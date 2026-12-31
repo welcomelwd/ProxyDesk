@@ -29,15 +29,8 @@
 #define VERSION "4.1.0"
 #define PID_CACHE_SIZE 1024
 #define PID_CACHE_TTL_MS 30000
-// Single packet-processor thread eliminates TCP packet reordering.
-// With multiple threads each racing to WinDivertRecv+WinDivertSend, thread N+1
-// can re-inject its segment before thread N injects segment N, causing the
-// relay's TCP stack to send DUPACKs back to the browser.  The browser
-// interprets 3+ DUPACKs as loss, halves its congestion window, and upload
-// throughput collapses 50% A single ordered thread prevents this entirely.
-// One thread is fast enough at 200 Mbps with 1460-byte segments there are
-// 17 000 packets/sec a single core processes well over 200000 packets/sec.
-#define NUM_PACKET_THREADS 1
+// One ordered reader per disjoint filter: TCP, DNS/local UDP, external UDP.
+#define NUM_PACKET_THREADS 3
 #define CONNECTION_HASH_SIZE 4096
 #define SOCKS5_BUFFER_SIZE 1024
 #define HTTP_BUFFER_SIZE 1024
@@ -98,6 +91,7 @@ typedef struct { DWORD pid; ULONGLONG created; } PROCESS_IDENTITY;
 
 typedef struct CONNECTION_INFO {
     UINT16 src_port;
+    UINT16 relay_port;         // local UDP flow identifier, never sent upstream
     BOOL   is_udp;             // protocol - a TCP and a UDP flow may share a local port
     UINT32 src_ip;
     UINT32 orig_dest_ip;
@@ -343,23 +337,22 @@ UINT32 rev_hash_v4(UINT32 dest_ip, UINT16 dest_port);
 UINT32 rev_hash_v6(const UINT8 dest_ip6[16], UINT16 dest_port);
 void rev_insert(CONNECTION_INFO *c);
 void rev_unlink(CONNECTION_INFO *c);
-void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, const PROCESS_IDENTITY *owner);
-void add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, const PROCESS_IDENTITY *owner);
+UINT16 add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, const PROCESS_IDENTITY *owner);
+UINT16 add_connection_v6(UINT16 src_port, BOOL is_udp, const UINT8 src_ip6[16], const UINT8 dest_ip6[16], UINT16 dest_port, UINT32 proxy_config_id, const PROCESS_IDENTITY *owner);
 BOOL get_connection_full_v6(UINT16 src_port, BOOL is_udp, UINT8 dest_ip6[16], UINT16 *dest_port, UINT32 *proxy_config_id);
-BOOL find_v6_udp_sender(const UINT8 orig_dest_ip6[16], UINT16 orig_dest_port, UINT8 src_ip6[16], UINT16 *src_port);
-// UDP decisions are valid only for the same source address, process generation and destination.
-// Changed owners or destinations must pass through policy evaluation again.
-// Returns TRUE if a valid entry exists (and was refreshed), FALSE if not tracked / evicted.
+BOOL find_udp_sender(BOOL v6, const void *remote, UINT16 remote_port, UINT32 proxy_id, void *local, UINT16 *relay_port);
+BOOL udp_relay_lookup(UINT16 relay_port, BOOL v6, const void *local, void *remote, UINT16 *remote_port, UINT16 *client_port, UINT32 *proxy_id);
+// Return a nonzero relay port only for the same endpoints and process generation.
 #define UDP_REEVAL_IDLE_MS 20000
-BOOL udp_flow_validate(UINT16 src_port, BOOL is_ipv6, const void *src_ip, const void *dest_ip, UINT16 dest_port);
+UINT16 udp_flow_validate(UINT16 src_port, BOOL is_ipv6, const void *src_ip, const void *dest_ip, UINT16 dest_port);
 
 // Short-lived cache of DIRECT decisions for UDP, with source and owner identity checks. UDP has no
 // SYN to decide once per connection, so every datagram of a direct flow used to repeat the
 // full process/rule lookup (OpenProcess per packet) on the single capture thread.
-// Capture-thread only (NUM_PACKET_THREADS == 1), so no locking.
+// Each UDP worker owns a separate cache and its own batch counter.
 #define UDP_DIRECT_TTL_MS 5000
-BOOL udp_direct_cached(BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port);
-void udp_direct_remember(BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port, const PROCESS_IDENTITY *owner);
+BOOL udp_direct_cached(BOOL local_udp, BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port, ULONGLONG batch);
+void udp_direct_remember(BOOL local_udp, BOOL is_ipv6, const void *src, const void *dst, UINT16 src_port, UINT16 dst_port, const PROCESS_IDENTITY *owner);
 void udp_direct_reset(void);
 
 // TCP close handling. A FIN must NOT delete the entry on the spot: a client that sends and closes

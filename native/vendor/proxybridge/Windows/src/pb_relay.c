@@ -2,6 +2,9 @@
 
 // Relay: TCP/UDP relay servers and per-connection worker threads.
 
+static BOOL relay_peer_ok_v4(UINT32 peer, UINT32 orig_dest);
+static BOOL relay_peer_ok_v6(const struct in6_addr *peer, const UINT8 orig_dest6[16]);
+
 DWORD WINAPI udp_relay_server(LPVOID arg)
 {
     WSADATA wsa_data;
@@ -166,9 +169,10 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                 UINT32 dest_ip;
                 UINT16 dest_port;
 
-                if (get_connection(from_port, TRUE, &dest_ip, &dest_port))
+                UINT32 proxy_config_id;
+                if (udp_relay_lookup(from_port, FALSE, NULL, &dest_ip, &dest_port, NULL, &proxy_config_id) &&
+                    relay_peer_ok_v4(from_addr.sin_addr.s_addr, dest_ip))
                 {
-                    UINT32 proxy_config_id = get_connection_proxy_id(from_port, TRUE);
                     PROXY_CONFIG *cfg = find_proxy_config(proxy_config_id);
 
                     if (cfg == NULL || cfg->type != PROXY_TYPE_SOCKS5)
@@ -271,39 +275,9 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                     UINT32 src_ip = (recv_buf[4]<<0)|(recv_buf[5]<<8)|(recv_buf[6]<<16)|(recv_buf[7]<<24);
                     UINT16 src_port = (recv_buf[8]<<8)|recv_buf[9];
 
-                    BOOL found = FALSE;
-                    UINT32 target_ip = 0;
-                    UINT16 target_port = 0;
-                    CONNECTION_INFO *winner_conn = NULL;
-
-                    AcquireSRWLockShared(&lock);
-                    ULONGLONG best_activity = 0;
-                    // O(1): only the reverse bucket for this (dest ip, dest port) - not the
-                    // whole table - then pick the most-recently-active matching client.
-                    for (CONNECTION_INFO *conn = connection_rev_table[rev_hash_v4(src_ip, src_port)];
-                         conn != NULL; conn = conn->rev_next)
-                    {
-                        if (conn->is_udp && !conn->is_ipv6 && conn->orig_dest_ip == src_ip && conn->orig_dest_port == src_port && connection_owner_matches(conn))
-                        {
-                            if (!found || conn->last_activity > best_activity)
-                            {
-                                target_ip    = conn->src_ip;
-                                target_port  = conn->src_port;
-                                best_activity = conn->last_activity;
-                                found        = TRUE;
-                                winner_conn  = conn;
-                                // Do NOT update last_activity here; doing so mid-loop corrupts
-                                // best_activity comparisons for later entries. Update after.
-                            }
-                        }
-                    }
-                    // Keep winner's session alive (update outside loop so comparisons above
-                    // use the original, unmodified timestamps for all candidates).
-                    if (winner_conn != NULL)
-                        InterlockedExchange64((LONGLONG volatile*)&winner_conn->last_activity, (LONGLONG)GetTickCount64());
-                    ReleaseSRWLockShared(&lock);
-
-                    if (found)
+                    UINT32 target_ip;
+                    UINT16 target_port;
+                    if (find_udp_sender(FALSE, &src_ip, src_port, cfg->config_id, &target_ip, &target_port))
                     {
                         struct sockaddr_in target_addr;
                         memset(&target_addr, 0, sizeof(target_addr));
@@ -329,7 +303,7 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
 
                     UINT8 target_ip6[16];
                     UINT16 target_port = 0;
-                    if (find_v6_udp_sender(src_ip6, src_port, target_ip6, &target_port) && udp_relay_socket6 != INVALID_SOCKET)
+                    if (find_udp_sender(TRUE, src_ip6, src_port, cfg->config_id, target_ip6, &target_port) && udp_relay_socket6 != INVALID_SOCKET)
                     {
                         struct sockaddr_in6 t6;
                         memset(&t6, 0, sizeof(t6));
@@ -357,7 +331,8 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                 UINT16 dest_port = 0;
                 UINT32 proxy_config_id = 0;
 
-                if (get_connection_full_v6(from_port, TRUE, dest_ip6, &dest_port, &proxy_config_id))
+                if (udp_relay_lookup(from_port, TRUE, NULL, dest_ip6, &dest_port, NULL, &proxy_config_id) &&
+                    relay_peer_ok_v6(&from_addr6.sin6_addr, dest_ip6))
                 {
                     PROXY_CONFIG *cfg = find_proxy_config(proxy_config_id);
                     if (cfg != NULL && cfg->type == PROXY_TYPE_SOCKS5)

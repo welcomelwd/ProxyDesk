@@ -15,6 +15,7 @@ volatile LONG port_direct_bitmap[2][2048] = {0};
 static const UINT16 test_port = 42053;
 static UINT32 test_address;
 static DWORD udp_owner = 101;
+static DWORD udp_table_reads;
 static BOOL interleave = FALSE;
 static HANDLE tcp_written, udp_written;
 
@@ -43,6 +44,7 @@ static DWORD WINAPI test_udp_table(PVOID buffer, PDWORD size, BOOL sorted, ULONG
     (void)sorted; (void)family; (void)table_class; (void)reserved;
     DWORD required = family == AF_INET6 ? sizeof(MIB_UDP6TABLE_OWNER_PID) : sizeof(MIB_UDPTABLE_OWNER_PID);
     if (!buffer || *size < required) { *size = required; return ERROR_INSUFFICIENT_BUFFER; }
+    ++udp_table_reads;
     if (family == AF_INET6) {
         MIB_UDP6TABLE_OWNER_PID *table = buffer;
         memset(table, 0, required); table->dwNumEntries = 1;
@@ -103,10 +105,14 @@ static void record_socket_event(BOOL ipv6, UINT32 address, DWORD pid, UINT64 end
     sockmap_thread(NULL);
 }
 
+static ULONGLONG test_tick;
+static ULONGLONG lookup_tick(void) { return test_tick ? test_tick : GetTickCount64(); }
+#define GetTickCount64 lookup_tick
 #define GetExtendedTcpTable test_tcp_table
 #define GetExtendedUdpTable test_udp_table
 #include "../../native/vendor/proxybridge/Windows/src/pb_process.c"
 #include "../../native/vendor/proxybridge/Windows/src/pb_conntrack.c"
+#undef GetTickCount64
 
 static DWORD WINAPI lookup_tcp(void *argument)
 {
@@ -131,6 +137,38 @@ int main(void)
     check(get_process_id_from_udp_connection(test_address, test_port) == 202,
         "Reused UDP ports do not inherit the previous application's DNS policy");
     clear_pid_cache();
+
+    // Two expired entries follow a live one in the same bucket. A second sweep
+    // in the connection cleaner used to drop the lock while retaining &entry->next.
+    test_tick = CONNECTION_STALE_TIMEOUT_MS + 1;
+    UINT32 bucket = pid_cache_hash(test_address, test_port, FALSE);
+    for (UINT16 port = test_port + 2; port > test_port; --port) {
+        cache_pid(test_address, port, 202, FALSE);
+        pid_cache[pid_cache_hash(test_address, port, FALSE)]->timestamp -= PID_CACHE_TTL_MS;
+    }
+    cache_pid(test_address, test_port, 101, FALSE);
+    pid_cache[bucket]->timestamp -= PID_CACHE_TTL_MS / 2;
+
+    // A packet can refresh a connection after the cleaner samples its clock.
+    UINT32 slot = test_port % CONNECTION_HASH_SIZE;
+    UINT32 reverse = rev_hash_v4(test_address, 443);
+    add_connection(test_port, FALSE, test_address, test_address, 443, 1, NULL);
+    CONNECTION_INFO *fresh = connection_hash_table[slot];
+    fresh->last_activity = test_tick + 1;
+    add_connection(test_port + CONNECTION_HASH_SIZE, FALSE, test_address, test_address, 443, 1, NULL);
+    connection_rev_table[reverse]->last_activity = 0;
+    cleanup_stale_connections();
+    cleanup_stale_pid_cache();
+    check(connection_hash_table[slot] == fresh && connection_rev_table[reverse] == fresh &&
+          fresh->next == NULL && fresh->rev_next == NULL,
+        "Cleanup removes only the stale connection from both indexes");
+    remove_connection(test_port, FALSE, FALSE);
+    check(get_cached_pid(test_address, test_port, FALSE) == 101 &&
+          pid_cache[bucket]->next == NULL,
+        "Cleanup keeps the live PID until its TTL and unlinks both expired neighbors");
+    remove_cached_pid(test_address, test_port, FALSE);
+    check(pid_cache[bucket] == NULL, "Port reuse after cleanup leaves no stale PID links");
+    test_tick = 0;
 
     tcp_written = CreateEventW(NULL, TRUE, FALSE, NULL);
     udp_written = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -206,27 +244,74 @@ int main(void)
         udp_owner = owner.pid;
         if (ipv6) add_connection_v6(test_port, TRUE, source6, destination6, 443, 777, &owner);
         else add_connection(test_port, TRUE, test_address, destination, 443, 777, &owner);
-        udp_direct_remember(ipv6, source, target, test_port, 443, &owner);
-        check(udp_flow_validate(test_port, ipv6, source, target, 443) && udp_direct_cached(ipv6, source, target, test_port, 443),
+        udp_direct_remember(FALSE, ipv6, source, target, test_port, 443, &owner);
+        check(udp_flow_validate(test_port, ipv6, source, target, 443) && udp_direct_cached(FALSE, ipv6, source, target, test_port, 443, 1),
             "The current UDP owner can reuse its own proxy and direct decisions");
+        DWORD reads = udp_table_reads;
+        check(udp_direct_cached(FALSE, ipv6, source, target, test_port, 443, 1) && reads == udp_table_reads,
+            "One received batch checks each direct UDP flow owner only once");
+        check(!udp_direct_cached(TRUE, ipv6, source, target, test_port, 443, 1),
+            "Local UDP and external UDP do not share direct decisions or batch identifiers");
         udp_owner = owner.pid + 1;
-        check(!udp_flow_validate(test_port, ipv6, source, target, 443) && !udp_direct_cached(ipv6, source, target, test_port, 443),
+        check(!udp_flow_validate(test_port, ipv6, source, target, 443) && !udp_direct_cached(FALSE, ipv6, source, target, test_port, 443, 2),
             "A new UDP owner cannot reuse either cached routing decision");
         udp_owner = owner.pid;
         PROCESS_IDENTITY old = owner; old.created--;
         if (ipv6) add_connection_v6(test_port, TRUE, source6, destination6, 443, 777, &old);
         else add_connection(test_port, TRUE, test_address, destination, 443, 777, &old);
-        udp_direct_remember(ipv6, source, target, test_port, 443, &old);
-        check(!udp_flow_validate(test_port, ipv6, source, target, 443) && !udp_direct_cached(ipv6, source, target, test_port, 443),
+        udp_direct_remember(FALSE, ipv6, source, target, test_port, 443, &old);
+        check(!udp_flow_validate(test_port, ipv6, source, target, 443) && !udp_direct_cached(FALSE, ipv6, source, target, test_port, 443, 1),
             "PID reuse cannot inherit a previous process generation's UDP decisions");
     }
     add_connection(test_port, TRUE, test_address, destination, 443, 777, &owner);
     check(!udp_flow_validate(test_port, FALSE, &test_address, &changed_destination, 8443),
         "A changed UDP destination must be evaluated against the rules again");
+    add_connection(test_port, TRUE, test_address, changed_destination, 443, 777, &owner);
+    check(udp_flow_validate(test_port, FALSE, &test_address, &destination, 443) &&
+          udp_flow_validate(test_port, FALSE, &test_address, &changed_destination, 443),
+        "One UDP socket retains both peers on the same remote port");
+    for (int v6 = 0; v6 <= 1; ++v6) {
+        const void *local = v6 ? (const void *)source6 : &test_address;
+        const void *peer = v6 ? (const void *)destination6 : &destination;
+        UINT8 other6[16]; memcpy(other6, destination6, 16); other6[15]++;
+        const void *other = v6 ? (const void *)other6 : &changed_destination;
+        UINT16 first = v6 ? add_connection_v6(test_port, TRUE, source6, destination6, 3478, 777, &owner)
+                          : add_connection(test_port, TRUE, test_address, destination, 3478, 777, &owner);
+        UINT16 second = v6 ? add_connection_v6(test_port, TRUE, source6, other6, 3478, 777, &owner)
+                           : add_connection(test_port, TRUE, test_address, changed_destination, 3478, 777, &owner);
+        UINT16 third = v6 ? add_connection_v6(test_port, TRUE, source6, destination6, 3479, 777, &owner)
+                          : add_connection(test_port, TRUE, test_address, destination, 3479, 777, &owner);
+        check(first && second && third && first != second && first != third && second != third &&
+              udp_flow_validate(test_port, v6, local, peer, 3478) == first,
+              "A socket can multiplex different peer IPs and ports without replacing the first flow");
+        UINT8 address[16], restored[16];
+        UINT16 port, app_port, alias;
+        UINT32 proxy;
+        check(udp_relay_lookup(first, v6, NULL, restored, &port, NULL, &proxy) &&
+              !memcmp(restored, peer, v6 ? 16 : 4) && port == 3478 && proxy == 777,
+              "Queued datagrams retain their destination and proxy");
+        check(find_udp_sender(v6, other, 3478, 777, address, &alias) && alias == second &&
+              !memcmp(address, local, v6 ? 16 : 4) &&
+              udp_relay_lookup(alias, v6, address, restored, &port, &app_port, NULL) &&
+              !memcmp(restored, other, v6 ? 16 : 4) && port == 3478 && app_port == test_port &&
+              find_udp_sender(v6, peer, 3478, 777, address, &alias) && alias == first,
+              "Out-of-order replies restore the correct local socket and remote endpoint");
+        check(!find_udp_sender(v6, peer, 3478, 888, address, &alias) &&
+              !udp_relay_lookup(first, !v6, NULL, restored, &port, NULL, NULL),
+              "Different proxies and address families cannot claim a reply");
+        udp_owner++;
+        check(!udp_relay_lookup(first, v6, NULL, restored, &port, NULL, NULL) &&
+              !udp_flow_validate(test_port, v6, local, peer, 3478),
+              "A reused port cannot receive the old owner's queued replies");
+        udp_owner--;
+        check(!udp_relay_lookup(first, v6, NULL, restored, &port, NULL, NULL) &&
+              udp_flow_validate(test_port, v6, local, other, 3478) == second,
+              "Removing a flow invalidates its relay port and leaves its sibling intact");
+    }
     UINT32 another_source = htonl(0x7f000002);
     add_connection(test_port, TRUE, test_address, destination, 443, 777, &owner);
-    udp_direct_remember(FALSE, &test_address, &destination, test_port, 443, &owner);
-    check(!udp_flow_validate(test_port, FALSE, &another_source, &destination, 443) && !udp_direct_cached(FALSE, &another_source, &destination, test_port, 443),
+    udp_direct_remember(FALSE, FALSE, &test_address, &destination, test_port, 443, &owner);
+    check(!udp_flow_validate(test_port, FALSE, &another_source, &destination, 443) && !udp_direct_cached(FALSE, FALSE, &another_source, &destination, test_port, 443, 2),
         "Different source addresses cannot share cached UDP decisions");
     udp_direct_reset();
     clear_pid_cache(); free(g_pidtbl_buf);

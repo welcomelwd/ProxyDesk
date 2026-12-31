@@ -409,13 +409,12 @@ void remove_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp)
     ReleaseSRWLockExclusive(&lock);
 }
 
-// Prune expired PID-cache entries so the table doesn't grow without bound over a long
-// session (entries were previously only ignored on lookup, never freed).
+// Keep the lock while walking a bucket: pp can point into a predecessor
+// that a new TCP SYN would otherwise evict and free.
 void cleanup_stale_pid_cache(void)
 {
-    ULONGLONG now = GetTickCount64();
-
     AcquireSRWLockExclusive(&lock);
+    ULONGLONG now = GetTickCount64();
     for (int i = 0; i < PID_CACHE_SIZE; i++)
     {
         PID_CACHE_ENTRY **pp = &pid_cache[i];

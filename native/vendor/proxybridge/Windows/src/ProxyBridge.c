@@ -25,6 +25,8 @@ SRWLOCK lock;
 // already in the valid unlocked state, so this is safe to use before ProxyBridge_Start.
 SRWLOCK g_rules_lock;
 HANDLE windivert_handle = INVALID_HANDLE_VALUE;
+static HANDLE tcp_handle = INVALID_HANDLE_VALUE;
+static HANDLE external_udp_handle = INVALID_HANDLE_VALUE;
 HANDLE packet_thread[NUM_PACKET_THREADS] = {NULL};
 HANDLE proxy_thread = NULL;
 HANDLE udp_relay_thread = NULL;
@@ -159,7 +161,13 @@ static BOOL pb_divert_send(HANDLE h, PVOID pkt, UINT len, const WINDIVERT_ADDRES
 
 DWORD WINAPI packet_processor(LPVOID arg)
 {
-    unsigned char packet[MAXBUF];
+    HANDLE capture = (HANDLE)arg;
+    const BOOL local_udp = capture == windivert_handle;
+    unsigned char buffer[MAXBUF];
+    WINDIVERT_ADDRESS addresses[32];
+    UINT index = 0, address_count = 0, remaining = 0;
+    PVOID next = NULL;
+    ULONGLONG batch = 0;
     UINT packet_len;
     WINDIVERT_ADDRESS addr;
     PWINDIVERT_IPHDR ip_header;
@@ -169,7 +177,21 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
     while (running)
     {
-        if (!WinDivertRecv(windivert_handle, packet, sizeof(packet), &packet_len, &addr))
+        // Receive already queued UDP datagrams together, without waiting to fill the buffer.
+        // Keep TCP reads single-packet and preserve injection order on both handles.
+        if (!remaining)
+        {
+            UINT addr_len = capture == tcp_handle ? sizeof(addr) : sizeof(addresses);
+            if (WinDivertRecvEx(capture, buffer, sizeof(buffer), &remaining, 0, addresses, &addr_len, NULL))
+            {
+                index = 0;
+                address_count = addr_len / sizeof(addr);
+                next = buffer;
+                ++batch;
+            }
+            else remaining = 0;
+        }
+        if (!remaining)
         {
             DWORD err = GetLastError();
             // Handle closed / shut down (ProxyBridge_Stop) - leave quietly.
@@ -191,10 +213,25 @@ DWORD WINAPI packet_processor(LPVOID arg)
         }
         recv_fail_streak = 0;
 
-        if (pd_handle_dns_packet(packet, packet_len, &addr)) continue;
+        if (index >= address_count)
+        {
+            log_message("Incomplete capture metadata, dropping unmatched bytes");
+            remaining = 0;
+            continue;
+        }
+        unsigned char *packet = next;
+        addr = addresses[index++];
         PWINDIVERT_IPV6HDR ipv6_header = NULL;
-        WinDivertHelperParsePacket(packet, packet_len, &ip_header, &ipv6_header, NULL,
-            NULL, NULL, &tcp_header, &udp_header, NULL, NULL, NULL, NULL);
+        UINT tail = 0;
+        if (!WinDivertHelperParsePacket(packet, remaining, &ip_header, &ipv6_header, NULL,
+            NULL, NULL, &tcp_header, &udp_header, NULL, NULL, &next, &tail))
+        {
+            remaining = 0;
+            continue;
+        }
+        packet_len = remaining - tail;
+        remaining = tail;
+        if (local_udp && pd_handle_dns_packet(packet, packet_len, &addr)) continue;
 
         if (ip_header == NULL)
         {
@@ -212,12 +249,12 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (sp == LOCAL_UDP_RELAY_PORT)
                     {
                         UINT16 client_sp = ntohs(udp_header->DstPort);
-                        UINT8  orig_dst6[16]; UINT16 orig_dp = 0; UINT32 dummy = 0;
-                        if (get_connection_full_v6(client_sp, TRUE, orig_dst6, &orig_dp, &dummy))
-                        {
-                            memcpy(ipv6_header->SrcAddr, orig_dst6, 16);
-                            udp_header->SrcPort = htons(orig_dp);
-                        }
+                        UINT8 orig_dst6[16]; UINT16 orig_dp, app_port;
+                        if (!udp_relay_lookup(client_sp, TRUE, ipv6_header->DstAddr, orig_dst6, &orig_dp, &app_port, NULL))
+                            continue;
+                        memcpy(ipv6_header->SrcAddr, orig_dst6, 16);
+                        udp_header->SrcPort = htons(orig_dp);
+                        udp_header->DstPort = htons(app_port);
                         // ::1 loopback: keep OUTBOUND so the loopback adapter echo
                         // delivers reliably (same reasoning as IPv4 path below).
                         // Non-loopback: inject INBOUND.
@@ -227,8 +264,10 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         goto ipv6u_send;
                     }
 
-                    if (udp_flow_validate(sp, TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, dp))
+                    UINT16 relay_port = udp_flow_validate(sp, TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, dp);
+                    if (relay_port)
                     {
+                        udp_header->SrcPort = htons(relay_port);
                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
                         static const UINT8 _lb6u2[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
                         BOOL both_lb=(memcmp(ipv6_header->SrcAddr,_lb6u2,16)==0&&memcmp(ipv6_header->DstAddr,_lb6u2,16)==0);
@@ -245,19 +284,19 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                     if (is_ipv6_multicast_or_linklocal((const UINT8*)ipv6_header->DstAddr))
                     {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
 
                     if (!g_has_active_rules && g_connection_callback == NULL)
                     {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
 
-                    if (udp_direct_cached(TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, sp, dp))
+                    if (udp_direct_cached(local_udp, TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, sp, dp, batch))
                     {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
 
@@ -267,7 +306,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     UINT32 pcid6u = 0;
                     action6u = check_process_rule_v6((const UINT8*)ipv6_header->SrcAddr, sp, (const UINT8*)ipv6_header->DstAddr, dp, TRUE, &pid6u, &pcid6u, &owner6u);
                     if (action6u == RULE_ACTION_DIRECT && pid6u > 0)
-                        udp_direct_remember(TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, sp, dp, &owner6u);
+                        udp_direct_remember(local_udp, TRUE, ipv6_header->SrcAddr, ipv6_header->DstAddr, sp, dp, &owner6u);
 
                     if (action6u == RULE_ACTION_PROXY && !g_localhost_via_proxy)
                     {
@@ -318,8 +357,10 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             // HTTP proxy can't relay UDP - drop
                             continue;
                         }
-                        add_connection_v6(sp, TRUE, (const UINT8*)ipv6_header->SrcAddr, (const UINT8*)ipv6_header->DstAddr, dp, pcid6u, &owner6u);
+                        relay_port = add_connection_v6(sp, TRUE, (const UINT8*)ipv6_header->SrcAddr, (const UINT8*)ipv6_header->DstAddr, dp, pcid6u, &owner6u);
+                        if (!relay_port) continue;
 
+                        udp_header->SrcPort = htons(relay_port);
                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
                         static const UINT8 _lb6up[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
                         BOOL both_lb=(memcmp(ipv6_header->SrcAddr,_lb6up,16)==0&&memcmp(ipv6_header->DstAddr,_lb6up,16)==0);
@@ -342,7 +383,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     {
                         // DIRECT (or no matching rule): unmodified packet, send as-is without
                         // recomputing checksums (wasteful + can clash with NIC offload, #161).
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
                 }
@@ -358,21 +399,21 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             if (udp_payload6_len > 0)
                                 snoop_dns_response(udp_payload6, udp_payload6_len);
                         }
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
                 }
 
             ipv6u_send:
                 WinDivertHelperCalcChecksums(packet, packet_len, &addr, 0);
-                WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                WinDivertSend(capture, packet, packet_len, NULL, &addr);
                 continue;
             }
 
             // IPv6 TCP only below
             if (tcp_header == NULL)
             {
-                WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                WinDivertSend(capture, packet, packet_len, NULL, &addr);
                 continue;
             }
 
@@ -390,7 +431,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (tcp_header->Fin || tcp_header->Rst) port_clear(sp, TRUE);
                     if (was_direct)
                     {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
                 }
@@ -444,20 +485,20 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 // Teardown of an untracked flow: nothing to decide (see the IPv4 path).
                 if (tcp_header->Fin || tcp_header->Rst)
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
                 // skip multicast/link-local
                 if (is_ipv6_multicast_or_linklocal((const UINT8*)ipv6_header->DstAddr))
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
                 if (!g_has_active_rules && g_connection_callback == NULL)
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
@@ -524,7 +565,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 if (action6 == RULE_ACTION_DIRECT)
                 {
                     port_set_direct(sp, TRUE);
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
                 else if (action6 == RULE_ACTION_BLOCK)
@@ -557,14 +598,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
             {
                 if (tcp_header->DstPort != htons(g_local_relay_port))
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
             }
 
         ipv6_send:
             WinDivertHelperCalcChecksums(packet, packet_len, &addr, 0);
-            WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+            WinDivertSend(capture, packet, packet_len, NULL, &addr);
             continue;
         }
 
@@ -572,14 +613,17 @@ DWORD WINAPI packet_processor(LPVOID arg)
         {
             if (addr.Outbound)
             {
+                UINT16 relay_port;
                 if (udp_header->SrcPort == htons(LOCAL_UDP_RELAY_PORT))
                 {
                     UINT16 dst_port = ntohs(udp_header->DstPort);
                     UINT32 orig_dest_ip;
                     UINT16 orig_dest_port;
 
-                    if (get_connection(dst_port, TRUE, &orig_dest_ip, &orig_dest_port))
+                    UINT16 app_port;
+                    if (udp_relay_lookup(dst_port, FALSE, &ip_header->DstAddr, &orig_dest_ip, &orig_dest_port, &app_port, NULL))
                     {
+                        udp_header->DstPort = htons(app_port);
                         // Restore both source IP and port to original destination
                         ip_header->SrcAddr = orig_dest_ip;
                         udp_header->SrcPort = htons(orig_dest_port);
@@ -607,12 +651,12 @@ DWORD WINAPI packet_processor(LPVOID arg)
                          is_proxy_udp_endpoint(ip_header->SrcAddr, ntohs(udp_header->SrcPort)))
                 {
                     // relay <-> proxy UDP relay traffic: never redirect or evaluate
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
-                else if (udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, &ip_header->SrcAddr, &ip_header->DstAddr, ntohs(udp_header->DstPort)))
+                else if ((relay_port = udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, &ip_header->SrcAddr, &ip_header->DstAddr, ntohs(udp_header->DstPort))) != 0)
                 {
-                    UINT16 src_port = ntohs(udp_header->SrcPort);
+                    udp_header->SrcPort = htons(relay_port);
                     udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
 
                     BYTE src_first_octet = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
@@ -640,14 +684,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (!g_has_active_rules && g_connection_callback == NULL)
                     {
                         // No rules and no logging - pass through immediately (no checksum needed for unmodified packets)
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
 
                     // Known DIRECT flow (decided within the last few seconds): skip the lookup.
-                    if (udp_direct_cached(FALSE, &src_ip, &dest_ip, src_port, dest_port))
+                    if (udp_direct_cached(local_udp, FALSE, &src_ip, &dest_ip, src_port, dest_port, batch))
                     {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
 
@@ -658,7 +702,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                     action = check_process_rule(src_ip, src_port, dest_ip, dest_port, TRUE, &pid, &proxy_config_id, &owner);
                     if (action == RULE_ACTION_DIRECT && pid > 0)
-                        udp_direct_remember(FALSE, &src_ip, &dest_ip, src_port, dest_port, &owner);
+                        udp_direct_remember(local_udp, FALSE, &src_ip, &dest_ip, src_port, dest_port, &owner);
 
                     // override PROXY to DIRECT if localhost proxy is disabled and destination is localhost
                     BYTE dest_first_octet = (dest_ip >> 0) & 0xFF;
@@ -725,9 +769,11 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                     if (action == RULE_ACTION_PROXY)
                     {
-                        add_connection(src_port, TRUE, src_ip, dest_ip, dest_port, proxy_config_id, &owner);
+                        relay_port = add_connection(src_port, TRUE, src_ip, dest_ip, dest_port, proxy_config_id, &owner);
+                        if (!relay_port) continue;
 
                         // redirect to UDP relay server at 127.0.0.1:34011
+                        udp_header->SrcPort = htons(relay_port);
                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
 
                         // check if source is localhost
@@ -753,7 +799,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         // DIRECT (or no matching rule): the packet is unmodified, so send it
                         // as-is. Recomputing checksums on an untouched packet is wasteful and
                         // can conflict with NIC checksum offload on some drivers (see #161).
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
                 }
@@ -773,7 +819,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             snoop_dns_response(udp_payload, udp_payload_len);
                     }
                     // Unmodified packet no checksum needed
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
@@ -781,7 +827,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
             // Modified UDP packet calculate checksums
             WinDivertHelperCalcChecksums(packet, packet_len, &addr, 0);
-            WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+            WinDivertSend(capture, packet, packet_len, NULL, &addr);
             continue;
         }        // TCP packets only from here
         if (tcp_header == NULL)
@@ -802,7 +848,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 if (sp != g_local_relay_port &&
                     is_proxy_server_endpoint(ip_header->DstAddr, ntohs(tcp_header->DstPort)))
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
@@ -827,7 +873,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         port_clear(sp, FALSE);
                     if (was_direct)
                     {
-                        WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                        WinDivertSend(capture, packet, packet_len, NULL, &addr);
                         continue;
                     }
                     // For PROXY/BLOCK decisions the connection was already added on the
@@ -901,14 +947,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 // an expensive lookup that also re-cached a stale DIRECT verdict for the port.
                 if (tcp_header->Fin || tcp_header->Rst)
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
                 // avoid rule pocess and packet process if no rules
                 if (!g_has_active_rules && g_connection_callback == NULL)
                 {
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
 
@@ -977,7 +1023,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     // fast-path at the top of the outbound branch (zero kernel calls).
                     port_set_direct(src_port, FALSE);
                     // Unmodified packet no checksum needed
-                    WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                    WinDivertSend(capture, packet, packet_len, NULL, &addr);
                     continue;
                 }
                 else if (action == RULE_ACTION_BLOCK)
@@ -1025,14 +1071,14 @@ DWORD WINAPI packet_processor(LPVOID arg)
             if (tcp_header->DstPort != htons(g_local_relay_port))
             {
                 // Unmodified return packet no checksum needed
-                WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                WinDivertSend(capture, packet, packet_len, NULL, &addr);
                 continue;
             }
         }
 
         // Modified TCP packet calculate checksums
         WinDivertHelperCalcChecksums(packet, packet_len, &addr, 0);
-        if (!WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr))
+        if (!WinDivertSend(capture, packet, packet_len, NULL, &addr))
         {
             log_message("Failed to send packet (%lu)", GetLastError());
         }
@@ -1222,23 +1268,37 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     // DHCP is deliberately excluded at the filter level so those packets never enter
     // ProxyBridge at all. DHCP is link-local broadcast (0.0.0.0 -> 255.255.255.255) and
     // #161  DHCPv4: client 68 / server 67     DHCPv6: client 546 / server 547
+    // Independent kernel queues keep bursts of UDP owner lookups off the TCP path.
+    // DNS callbacks inject through windivert_handle. Keep local relay traffic and
+    // DNS off the external datagram queue without changing which packets we route.
     snprintf(filter, sizeof(filter),
         "not impostor and ("
-        "(tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
         "(udp and (outbound or loopback or (udp.DstPort == %d or udp.SrcPort == %d)) and "
             "udp.SrcPort != 67 and udp.DstPort != 67 and udp.SrcPort != 68 and udp.DstPort != 68) or "
         "(udp and not outbound and udp.SrcPort == 53) or "
         "(ipv6 and udp and not outbound and udp.SrcPort == 53) or "
-        "(ipv6 and tcp and (outbound or loopback or (tcp.DstPort == %d or tcp.SrcPort == %d))) or "
         "(ipv6 and udp and (outbound or loopback or (udp.DstPort == %d or udp.SrcPort == %d)) and "
             "udp.SrcPort != 546 and udp.DstPort != 546 and udp.SrcPort != 547 and udp.DstPort != 547))",
-        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT,
-        g_local_relay_port, g_local_relay_port, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT);
+        LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT, LOCAL_UDP_RELAY_PORT);
 
-    // Note: Added 'loopback' to filter to capture localhost (127.x.x.x) traffic
-    // This enables proxying local connections for MITM scenarios
-    windivert_handle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, priority, 0);
-    if (windivert_handle == INVALID_HANDLE_VALUE)
+    const char *local_udp = "(loopback or udp.DstPort == 53 or udp.SrcPort == 53)";
+    char udp_filter[FILTER_BUFFER_SIZE];
+    snprintf(udp_filter, sizeof(udp_filter), "%s and %s", filter, local_udp);
+    windivert_handle = WinDivertOpen(udp_filter, WINDIVERT_LAYER_NETWORK, priority, 0);
+    if (windivert_handle != INVALID_HANDLE_VALUE)
+    {
+        snprintf(udp_filter, sizeof(udp_filter),
+            "%s and not loopback and udp.DstPort != 53 and udp.SrcPort != 53", filter);
+        external_udp_handle = WinDivertOpen(udp_filter, WINDIVERT_LAYER_NETWORK, priority, 0);
+    }
+    if (external_udp_handle != INVALID_HANDLE_VALUE)
+    {
+        snprintf(filter, sizeof(filter),
+            "not impostor and tcp and (outbound or loopback or tcp.DstPort == %d or tcp.SrcPort == %d)",
+            g_local_relay_port, g_local_relay_port);
+        tcp_handle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, priority, 0);
+    }
+    if (tcp_handle == INVALID_HANDLE_VALUE)
     {
         DWORD wd_err = GetLastError();
         switch (wd_err)
@@ -1262,10 +1322,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
                 log_message("Failed to open WinDivert (%lu): Ensure ProxyBridge is installed correctly and running as Administrator.", wd_err);
                 break;
         }
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1274,44 +1331,21 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     // Optional: if it cannot be opened the lookups fall back to the table.
     sockmap_start();
 
-    // WINDIVERT_PARAM_QUEUE_LENGTH: max packets in queue (range 32–16384).
-    // Under heavy upload the kernel enqueues bursts of outbound packets faster
-    // than the 4 packet threads can drain them; a full queue drops arriving
-    // packets → TCP sees loss → retransmit + congestion-window halving.
-    WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
-    // WINDIVERT_PARAM_QUEUE_TIME: ms a packet waits before being dropped
-    // (range 100–16000, default 2000).  The old value of 8 ms was below the
-    // minimum (100 ms) and caused aggressive packet drops under any sustained
-    // upload load, directly producing the 40-60% upload throughput loss.
-    WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_TIME, 2000);
-    // WINDIVERT_PARAM_QUEUE_SIZE: max total bytes in queue (range 65535–33553920).
-    // Raise to the maximum so a burst of large packets never hits a byte cap.
-    WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_SIZE, 33553920);
-
+    HANDLE captures[NUM_PACKET_THREADS] = {tcp_handle, windivert_handle, external_udp_handle};
     for (int i = 0; i < NUM_PACKET_THREADS; i++)
     {
-        packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
+        WinDivertSetParam(captures[i], WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
+        WinDivertSetParam(captures[i], WINDIVERT_PARAM_QUEUE_TIME, 2000);
+        WinDivertSetParam(captures[i], WINDIVERT_PARAM_QUEUE_SIZE, 33553920);
+        packet_thread[i] = CreateThread(NULL, 0, packet_processor, captures[i], 0, NULL);
         if (packet_thread[i] == NULL)
         {
-            running = FALSE;
-            for (int j = 0; j < i; j++)
-            {
-                if (packet_thread[j] != NULL)
-                {
-                    WaitForSingleObject(packet_thread[j], 5000);
-                    CloseHandle(packet_thread[j]);
-                    packet_thread[j] = NULL;
-                }
-            }
-            pd_dns_stop();
-            WinDivertClose(windivert_handle);
-            windivert_handle = INVALID_HANDLE_VALUE;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            log_message("Cannot start %s packet worker (error %lu)", i == 0 ? "TCP" : "UDP", GetLastError());
+            ProxyBridge_Stop();
             return FALSE;
         }
     }
+    log_message("Separate TCP and UDP capture queues active; DNS and loopback UDP isolated");
 
     update_has_active_rules();
 
@@ -1356,21 +1390,23 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
     pd_dns_stop();
     sockmap_stop();
 
-    if (windivert_handle != INVALID_HANDLE_VALUE)
-    {
-        WinDivertShutdown(windivert_handle, WINDIVERT_SHUTDOWN_BOTH);
-        WinDivertClose(windivert_handle);
-        windivert_handle = INVALID_HANDLE_VALUE;
-    }
-
-    // process alll packets before we stop, make sure packets are not dropped
+    // Wake all readers and let in-flight sends finish before releasing handles.
+    HANDLE *captures[NUM_PACKET_THREADS] = {&tcp_handle, &windivert_handle, &external_udp_handle};
+    for (int i = 0; i < NUM_PACKET_THREADS; i++)
+        if (*captures[i] != INVALID_HANDLE_VALUE)
+            WinDivertShutdown(*captures[i], WINDIVERT_SHUTDOWN_RECV);
     for (int i = 0; i < NUM_PACKET_THREADS; i++)
     {
         if (packet_thread[i] != NULL)
         {
-            WaitForSingleObject(packet_thread[i], 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
+            WaitForSingleObject(packet_thread[i], INFINITE);
             CloseHandle(packet_thread[i]);
             packet_thread[i] = NULL;
+        }
+        if (*captures[i] != INVALID_HANDLE_VALUE)
+        {
+            WinDivertClose(*captures[i]);
+            *captures[i] = INVALID_HANDLE_VALUE;
         }
     }
 
@@ -1417,12 +1453,10 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
         {
             CONNECTION_INFO *to_free = connection_hash_table[i];
             connection_hash_table[i] = connection_hash_table[i]->next;
+            rev_unlink(to_free);
             free(to_free);
         }
     }
-    // Entries were freed via the forward table above; just drop the reverse index's
-    // dangling bucket pointers so a later Start doesn't walk freed memory.
-    memset(connection_rev_table, 0, sizeof(connection_rev_table));
     ReleaseSRWLockExclusive(&lock);
 
     // Clear logged connections list
